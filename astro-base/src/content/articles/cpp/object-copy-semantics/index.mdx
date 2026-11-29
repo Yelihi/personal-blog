@@ -1,0 +1,725 @@
+---
+title: '객체를 복사한다는 것은 개발자의 설계에서 의미를 가진다'
+excerpt: 'C++에서 객체를 복사할 때 어떤 상태를 독립적으로 유지하고 어떤 자원을 공유할지 살펴본다.'
+date: '2026.11.29'
+category: 'C++'
+tags: ['C++', 'Copy Semantics', 'Ownership']
+description: 'C++의 복사 생성자와 복사 대입을 중심으로 객체의 상태와 자원 소유권을 어떻게 다룰지, 그리고 어떤 경우에 복사를 허용하거나 제한할지 살펴본다.'
+coverImage: './image1.svg'
+---
+
+JavaScript를 쓰면서 전개 구문으로 객체를 복사하는 일은 익숙했다. 전개 구문으로 바깥 객체를 새로 만들어도 안쪽 객체는 원본과 함께 쓴다. 그렇다면 안쪽 값을 바꾸고 싶을 때는 어디까지 새로 만들어야 할까?
+
+그런데 C++의 복사 생성자(Copy Constructor)를 공부하다가, 비슷하게 생긴 두 줄이 눈에 들어왔다.
+
+```cpp
+User b = a;
+```
+
+```javascript
+const b = a;
+```
+
+C++의 `User b = a`에서는 `b`라는 새 객체가 생긴다. JavaScript의 `const b = a`에서는 `a`와 `b`가 같은 객체를 가리킨다. 처음에는 이 차이만 보면 된다고 생각했다. 그런데 C++에서는 복사를 직접 정의할 수도 있고, 아예 못 하게 막을 수도 있었다. 어떤 객체는 복사해도 되고 어떤 객체는 막아야 하는 걸까? Chromium 코드에서 실제로 어떤 선택을 했는지 보고, 프론트엔드에서 상태를 복사할 때의 고민과도 연결해보려 한다.
+
+## C++은 왜 복사 생성자를 제공할까?
+
+### 좌표와 문자열을 복사해보면
+
+먼저 C에서 좌표를 복사하는 경우부터 생각해보자. C에서는 `int`처럼 구조체도 값으로 다룰 수 있다.
+
+```c
+struct Point { int x; int y; };
+struct Point a = {10, 20};
+struct Point b = a;
+b.x = 30;
+```
+
+`b.x`를 30으로 바꿔도 `a.x`는 10이다. C++에서도 클래스로 같은 코드를 작성할 수 있다. C에서 구조체를 값으로 다루던 방식이 사용자 정의 타입에도 이어진 것이다.
+
+```cpp
+class Point {
+public:
+    int x, y;
+    Point(int x, int y) : x(x), y(y) {}
+};
+Point a(10, 20);
+Point b = a;
+```
+
+이렇게 내가 정의한 타입도 생성하거나 복사할 수 있고, 함수에 넘기거나 반환할 수도 있다. 좌표보다 조금 더 복잡한 `std::string`도 사용법은 비슷하다.
+
+```cpp
+std::string a = "Hello";
+std::string b = a;
+b += " World";
+```
+
+`b`에 문자열을 이어 붙이면 `b`는 `Hello World`가 되고, `a`에는 `Hello`가 그대로 남는다. 이렇게 복사본을 원본과 따로 바꿀 수 있는 동작을 값 의미론(Value Semantics)이라고 한다.
+
+### 객체를 복사한다는 것은 자원까지 복사한다는 의미일까?
+
+좌표나 문자열은 복사한 뒤 결과를 예상하기 쉽다. 그런데 클래스가 직접 할당한 메모리나 파일, 네트워크 연결을 가지고 있다면 어떨까?
+
+```cpp
+File a("example.txt");
+File b = a;
+```
+
+`File b = a`라고 쓰면 어떤 일이 일어나야 할까? 파일 내용을 통째로 복제할 수도 있고, 같은 파일을 읽고 쓸 수 있게 핸들만 하나 더 만들 수도 있다. 핸들은 프로그램이 열린 파일을 읽거나 쓸 때 사용하는 값이다. 어떤 동작이 필요한지는 클래스를 만드는 사람이 정해야 한다.
+
+| 관리 대상     | 가능한 복사의 의미                        |
+| ------------- | ----------------------------------------- |
+| 좌표          | 독립적인 값 생성                          |
+| 문자열        | 독립적으로 변경 가능한 문자열             |
+| 이미지 버퍼   | 픽셀 복제 또는 공유                       |
+| 파일 핸들     | 동일 파일에 대한 접근 핸들 복제 또는 공유 |
+| 네트워크 연결 | 기존 연결 공유 또는 복사 금지             |
+| 뮤텍스        | 복사 금지                                 |
+
+그래서 C++에서는 타입을 정의하는 쪽에서 복사 생성자로 이 동작을 정할 수 있다. 여기서 이름이 비슷한 복사 대입과도 구분해볼 필요가 있다.
+
+```cpp
+class Point {
+public:
+    int x, y;
+    Point(int x, int y) : x(x), y(y) {}
+    Point(const Point& other) : x(other.x), y(other.y) {}
+};
+Point a(10, 20);
+Point b = a; // 복사 생성자
+Point c(0, 0);
+c = a;       // 복사 대입 연산자
+```
+
+`Point b = a`에서는 아직 없던 `b`를 만들고, `c = a`에서는 이미 있던 `c`의 상태를 바꾼다. 좌표라면 두 경우 다 `x`와 `y`를 옮기면 된다. `c`가 이미 메모리나 파일 핸들을 가지고 있었다면 대입할 때 그 자원을 어떻게 처리할지도 정해야 한다.
+
+### 왜 컴파일러는 깊은 복사를 기본으로 제공하지 않을까?
+
+컴파일러가 만드는 기본 복사 생성자는 객체 안의 멤버를 하나씩 복사한다. 아래 `User`라면 `age`를 복사하고, 이어서 `address`를 그 타입의 방식대로 복사한다. 이를 멤버 단위 복사라고 한다.
+
+```cpp
+struct Address { int postalCode; };
+struct User { int age; Address address; };
+User a{30, {12345}};
+User b = a;
+```
+
+위 코드에서 `a`와 `b`는 각자의 `Address` 하위 객체를 가진다. 여기서 멤버를 `Address* address`로 바꿔보면 복사되는 값은 주소다. 두 포인터로 접근하는 `Address`는 같은 객체다.
+
+![값 멤버와 포인터 멤버의 복사](./01-member-copy.svg)
+
+두 `User`가 같은 주소를 함께 수정해야 한다면 같은 `Address`를 가리키게 하면 된다. 각자 주소를 수정해야 한다면 `Address`를 하나 더 만들어야 한다.
+
+### 복사가 왜 메모리 안전성에 영향을 미칠까?
+
+```cpp
+class Buffer {
+    int* data_;
+public:
+    explicit Buffer(int value) : data_(new int(value)) {}
+    ~Buffer() { delete data_; }
+};
+{
+    Buffer a(100);
+    Buffer b = a;
+} // 정의되지 않은 동작: 동일 메모리를 두 번 해제하려 함
+```
+
+`Buffer`를 만들 때 `new`로 메모리를 확보하고, `Buffer`가 사라질 때 소멸자의 `delete`로 돌려준다. 이렇게 객체가 살아 있는 동안 필요한 자원을 객체가 관리하는 방식이 RAII다. 그런데 `Buffer b = a`를 하면 두 객체의 `data_`에 같은 주소가 들어간다.
+
+![Double Free가 발생하는 과정](./02-double-free.svg)
+
+나중에 만든 `b`가 먼저 사라지면서 메모리를 돌려준다. 그다음 `a`도 사라지면서 같은 메모리를 다시 돌려주려고 한다. 같은 메모리를 두 번 해제하는 이 문제를 Double Free라고 한다.
+
+두 `Buffer`가 각자 메모리를 가져야 한다면, 복사 생성자에서 새 공간을 만들고 그 안에 값을 넣을 수 있다.
+
+```cpp
+Buffer(const Buffer& other) : data_(new int(*other.data_)) {}
+```
+
+이렇게 하면 새 `b`를 만드는 `Buffer b = a`는 해결된다. 하지만 이미 있는 `b`에 `b = a`라고 쓰면 여전히 주소가 복사된다. 두 경우를 직접 구현하는 대신 복사와 메모리 관리를 이미 처리해주는 `std::vector`를 쓸 수 있다.
+
+```cpp
+class Buffer {
+    std::vector<int> data_;
+public:
+    explicit Buffer(int value) : data_{value} {}
+};
+```
+
+이제 `Buffer`를 복사하면 `std::vector`가 원소를 새 공간에 복사한다. 각 객체가 사라질 때는 자기 `vector`가 메모리를 돌려준다. 이렇게 멤버가 자원을 관리하게 해서 소멸자나 복사·이동 함수를 따로 작성할 필요를 없애는 것이 Rule of Zero다.
+
+## Chromium에서는 어떤 때 복사하고 어떤 때 공유할까?
+
+여기까지는 간단한 예제로 봤으니 실제 코드에서는 어떻게 정했는지 궁금했다. Chromium의 타입 네 개를 놓고 보니, 버퍼를 따로 가져야 할 때와 이미 있는 메모리를 계속 써야 할 때의 선택이 달랐다.
+
+| 클래스                   | 복사 정책               | 설계 목적                    |
+| ------------------------ | ----------------------- | ---------------------------- |
+| `base::Pickle`           | 깊은 복사               | 독립적인 버퍼 소유           |
+| `scoped_refptr`          | 공유 소유권             | 데이터 복제 없이 수명 보장   |
+| `net::DrainableIOBuffer` | 기존 버퍼 공유          | 불필요한 데이터 복제 방지    |
+| `base::Value`            | 복사 금지, 명시적 Clone | 의도하지 않은 복사 비용 방지 |
+
+### Pickle은 왜 버퍼를 따로 만들까?
+
+`base::Pickle`은 숫자나 문자열을 나중에 다시 읽을 수 있도록 메모리에 차례로 기록한다. 데이터를 이렇게 저장할 수 있는 형태로 바꾸는 일을 직렬화라고 하고, 그 데이터를 담는 메모리 공간을 버퍼라고 한다.
+
+복사한 `Pickle`도 원래 버퍼를 가리키면 어떻게 될까? 원본이 먼저 사라지면서 버퍼를 해제하면 복사본도 그 데이터를 읽을 수 없게 된다. Chromium은 복사본이 쓸 버퍼를 따로 만든다.
+
+[base/pickle.cc](https://github.com/chromium/chromium/blob/b620a4358dba923494ff8ab332778726579c28ab/base/pickle.cc#L409-L419)에서 복사 생성자 구현을 그대로 가져왔다.
+
+```cpp
+Pickle::Pickle(const Pickle& other)
+    // 복사본은 원본의 버퍼 주소를 물려받지 않는다.
+    : header_(nullptr),
+      header_size_(other.header_size_),
+      capacity_after_header_(0),
+      write_offset_(other.write_offset_) {
+  if (other.header_) {
+    // 원본에 데이터가 있으면 복사본이 쓸 공간을 확보한다.
+    Resize(other.header_->payload_size);
+    // 원본의 헤더와 데이터를 새 버퍼에 함께 복사한다.
+    UNSAFE_TODO(memcpy(header_, other.header_,
+                       header_size_ + other.header_->payload_size));
+  }
+}
+```
+
+위 코드에서 먼저 `Resize()`로 복사본이 쓸 공간을 확보한다. 그다음 `memcpy()`로 원래 버퍼에 담았던 데이터와 그 앞에 붙은 헤더를 새 공간에 복사한다.
+
+![Pickle의 독립적인 버퍼 복제](./04-pickle-copy.svg)
+
+예를 들어 원본에 숫자 `100`과 문자열 `Chromium`을 기록했다면, 복사본의 버퍼에도 같은 내용이 들어간다. 이제 원본이 사라져도 복사본은 자기 버퍼에서 그 내용을 읽을 수 있다.
+
+복사본을 따로 쓸 수 있는 대신, 버퍼가 클수록 새로 필요한 메모리와 복사하는 시간도 늘어난다.
+
+### scoped_refptr를 복사하면 무엇이 늘어날까?
+
+반대로 10MB 버퍼를 다섯 컴포넌트가 같이 읽는다고 생각해보자. 각자 복사하면 데이터에만 50MB가 들지만, 하나를 공유하면 관리 비용을 빼고 10MB면 된다. 그러면 버퍼가 언제까지 살아 있어야 하는지 정해야 한다.
+
+[base/memory/scoped_refptr.h](https://github.com/chromium/chromium/blob/b620a4358dba923494ff8ab332778726579c28ab/base/memory/scoped_refptr.h#L247-L282)의 복사 생성자는 원본 포인터를 다른 생성자에 전달한다.
+
+```cpp
+  // Copy constructor. This is required in addition to the copy conversion
+  // constructor below.
+  // 원본과 같은 객체를 가리키도록 아래 포인터 생성자에 맡긴다.
+  scoped_refptr(const scoped_refptr& r) : scoped_refptr(r.ptr_) {}
+```
+
+새 `scoped_refptr`가 객체를 받으면 `AddRef()`로 공유 소유자의 수를 하나 늘린다. 스마트 포인터가 사라질 때는 `Release()`로 하나 줄인다.
+
+```cpp
+  scoped_refptr(T* p) : ptr_(p) {
+    if (ptr_) {
+      // 객체는 그대로 두고, 함께 쓰는 소유자 수만 하나 늘린다.
+      AddRef(ptr_);
+    }
+  }
+
+  // … 복사 및 이동 생성자 선언 생략 …
+
+  ~scoped_refptr() {
+    static_assert(!base::subtle::IsRefCountPreferenceOverridden(
+                      static_cast<T*>(nullptr), static_cast<T*>(nullptr)),
+                  "It's unsafe to override the ref count preference."
+                  " Please remove REQUIRE_ADOPTION_FOR_REFCOUNTED_TYPE"
+                  " from subclasses.");
+    if (ptr_) {
+      // 이 포인터가 사라지면 공유 소유자 수를 하나 줄인다.
+      Release(ptr_);
+    }
+  }
+```
+
+![참조 카운팅 기반 공유 소유권](./05-reference-count.svg)
+
+두 곳에서 같은 버퍼를 쓰다가 한쪽이 먼저 작업을 끝내도, 남은 쪽은 계속 버퍼를 읽을 수 있다. 마지막 소유자가 사라졌을 때 버퍼를 정리한다. 이렇게 소유자의 수를 세는 방식을 참조 카운팅이라고 한다.
+
+같은 버퍼를 쓰는 동안에는 한쪽에서 바꾼 내용이 다른 쪽에서도 보일 수 있다. 두 곳에서 동시에 수정해도 안전한지는 따로 봐야 한다.
+
+### DrainableIOBuffer는 남은 바이트를 어떻게 다룰까?
+
+1,000바이트를 보내다가 400바이트만 처리되었다고 해보자. 다음 요청에 필요한 건 남은 600바이트가 어디서 시작하는지다. 기존 버퍼가 살아 있다면 읽기 시작할 위치만 옮겨도 된다.
+
+Chromium의 [DrainableIOBuffer](https://github.com/chromium/chromium/blob/b620a4358dba923494ff8ab332778726579c28ab/net/base/io_buffer.cc#L85-L110)는 원래 버퍼를 스마트 포인터로 보관한다. `DidConsume()`은 이번에 처리한 양을 받고, `SetOffset()`은 버퍼 시작점부터 어디까지 처리했는지를 받는다. 이미 400바이트를 처리한 뒤 200바이트를 더 보냈다면, `DidConsume(200)`이 `SetOffset(600)`을 호출해 누적 위치를 600으로 갱신한다.
+
+```cpp
+DrainableIOBuffer::DrainableIOBuffer(scoped_refptr<IOBuffer> base, size_t size)
+    // 앞에서 size 바이트만 사용하고, base_로 원래 버퍼를 유지한다.
+    : IOBuffer(base->first(size)), base_(std::move(base)) {}
+
+void DrainableIOBuffer::DidConsume(int bytes) {
+  // 지금까지 처리한 양에 이번에 처리한 양을 더한다.
+  SetOffset(used_ + bytes);
+}
+
+// … 바이트 수를 조회하는 메서드 생략 …
+
+void DrainableIOBuffer::SetOffset(int bytes) {
+  CHECK_GE(bytes, 0);
+  // Length from the start of `base_` to the end of the buffer passed in to the
+  // constructor isn't stored anywhere, so need to calculate it.
+  // 남은 길이와 이미 처리한 길이를 더하면 처음 길이가 된다.
+  int length = size() + used_;
+  CHECK_LE(bytes, length);
+  used_ = bytes;
+  // 원래 버퍼에서 아직 처리하지 않은 범위만 가리킨다.
+  SetSpan(base_->span().subspan(base::checked_cast<size_t>(used_),
+                                base::checked_cast<size_t>(length - bytes)));
+}
+```
+
+![네트워크 버퍼의 소비 위치와 공유](./06-io-buffer.svg)
+
+예제에서 `DidConsume(400)`을 호출하면 `SetOffset()`이 다음 시작 위치를 400바이트 뒤로 옮긴다. 다음 전송은 같은 버퍼에서 남은 600바이트를 읽으면 된다.
+
+전송을 시작한 함수가 먼저 끝나더라도 다음 전송에 데이터가 필요할 수 있다. 그래서 `base_`가 원래 버퍼 객체를 계속 잡아둔다. 버퍼 객체가 다른 곳에서 메모리를 빌려왔다면 그 메모리도 전송이 끝날 때까지 살아 있어야 한다.
+
+### base::Value는 복제할 수 있는데 왜 복사를 막았을까?
+
+`base::Value`는 JSON처럼 숫자, 문자열, 목록 등을 표현할 수 있다. 예를 들어 사용자 정보 안에 설정을 넣고, 그 설정 안에 테마 값을 넣을 수 있다.
+
+[base/values.h](https://github.com/chromium/chromium/blob/b620a4358dba923494ff8ab332778726579c28ab/base/values.h#L742-L747)에는 다음과 같은 선언이 있다.
+
+```cpp
+  // Deleted to prevent accidental copying.
+  // 일반 복사 생성과 복사 대입을 막는다.
+  Value(const Value&) = delete;
+  Value& operator=(const Value&) = delete;
+
+  // Creates a deep copy of this value.
+  // 독립적인 복사본이 필요할 때 호출한다.
+  Value Clone() const;
+```
+
+여기서 `= delete`는 복사 생성이나 복사 대입을 사용하면 컴파일 오류가 나도록 하는 문법이다.
+
+`base::Value` 타입의 `a`가 있다면 `base::Value b = a`는 컴파일 오류가 나고, `base::Value b = a.Clone()`은 새 값을 만든다.
+
+사용자 정보 한 건을 복제하는 것처럼 보여도, 안에 설정 목록이 들어 있으면 그 안의 값까지 복사해야 한다. `Clone()`을 직접 쓰게 하면 그 자리에서 복사가 일어난다는 걸 코드를 읽는 사람도 알 수 있다.
+
+값을 읽기만 할 때는 기존 객체를 참조로 넘길 수 있다. 원본과 따로 바꿀 값이 필요할 때 `Clone()`을 쓴다.
+
+[base/values.cc](https://github.com/chromium/chromium/blob/b620a4358dba923494ff8ab332778726579c28ab/base/values.cc#L224-L438)의 `Value::Clone()`은 타입별 복제 로직에 위임한다. 딕셔너리와 리스트는 하위 값을 재귀적으로 복제한다.
+
+```cpp
+Value Value::Clone() const {
+  // 안에 들어 있는 값의 종류에 맞는 복사 방법을 선택한다.
+  return CloningHelper::Clone(data_);
+}
+
+// … 두 Clone() 정의 사이의 구현 생략 …
+
+DictValue DictValue::Clone() const {
+  // 복사한 이름과 값을 담을 새 저장 공간을 준비한다.
+  std::vector<std::pair<std::string, std::unique_ptr<Value>>> storage;
+  storage.reserve(storage_.size());
+
+  for (const auto& [key, value] : storage_) {
+    // 이름을 옮겨 적고, 각 이름에 연결된 값도 새로 복제한다.
+    storage.emplace_back(key, std::make_unique<Value>(value->Clone()));
+  }
+
+  // `storage` is already sorted and unique by construction, which allows us to
+  // avoid an additional O(n log n) step.
+  return DictValue(flat_map<std::string, std::unique_ptr<Value>>(
+      sorted_unique, std::move(storage)));
+}
+```
+
+![중첩된 Value의 독립적인 복제](./07-value-clone.svg)
+
+사용자 정보 안에 설정이 들어 있다면 설정도 새로 만들어진다. 복제한 사용자 정보의 테마를 바꿔도 원본의 테마는 그대로다.
+
+### 복사 방식을 고를 때 먼저 볼 것
+
+| 요구사항               | 설계 선택                | 대표 타입                 |
+| ---------------------- | ------------------------ | ------------------------- |
+| 원본과 복사본의 독립성 | 깊은 복사 또는 값 의미론 | Pickle, vector            |
+| 동일 자원을 함께 사용  | 공유 소유권              | scoped_refptr, shared_ptr |
+| 잠시 빌려 사용         | 비소유 참조              | span, 비소유 raw pointer  |
+| 단독 소유권            | 복사 금지 및 이동        | unique_ptr                |
+| 복제 비용이 큼         | 명시적인 복제            | Value::Clone()            |
+
+네 가지 사례를 보면서 스마트 포인터를 볼 때도 어떤 주소를 담고 있는지보다 그 주소를 누가 언제까지 유효하게 유지하는지를 먼저 보게 됐다. 그다음에 같은 데이터를 함께 바꿔도 되는지, 아니면 한쪽의 변경이 다른 쪽에 보이면 안 되는지 따져볼 수 있다.
+
+## JavaScript의 객체 공유와 복사는 어떻게 동작할까?
+
+### 두 언어가 해결하려는 문제는 무엇이었을까?
+
+C++의 복사 생성자를 보고 나니 JavaScript에서는 왜 비슷하게 생긴 대입이 다르게 동작하는지 궁금했다. 동작을 비교하기 전에 두 언어가 처음 쓰였던 상황부터 살펴봤다. 그다음 주소 객체와 DOM 버튼을 예로 들어, 지금의 JavaScript에서 같은 객체를 가리킨다는 게 어떤 의미인지 확인해봤다.
+
+C++은 C처럼 메모리의 배치나 객체의 수명을 직접 제어하면서도 큰 프로그램을 타입으로 나눠 설계할 수 있도록 발전했다. 앞에서 본 `Point`처럼 개발자가 만든 타입도 그 과정에서 사용할 수 있게 됐다.
+
+좌표를 정수처럼 통째로 복사할 수도 있지만, 파일이나 메모리를 가진 객체라면 복사할 때 무엇을 공유하고 누가 정리할지 타입에서 정할 필요가 있었다.
+
+JavaScript가 처음 쓰인 곳은 웹 브라우저였다. 1995년 Netscape에서 웹 페이지에 동작을 붙이기 위한 스크립트 언어로 등장했다.
+
+Allen Wirfs-Brock과 Brendan Eich의 논문을 보면, 초기 JavaScript는 페이지에 짧은 코드를 넣어 화면을 바꾸거나 버튼 클릭 같은 사용자 입력에 반응하는 데 쓰였다. [JavaScript: The First 20 Years](https://zenodo.org/records/4960086)
+
+그 과정에서 JavaScript는 여러 언어에서 서로 다른 특징을 가져왔다.
+
+| 영향을 받은 언어 | JavaScript에 반영된 특징            |
+| ---------------- | ----------------------------------- |
+| Java             | 익숙한 문법과 기본 타입·객체의 구분 |
+| Scheme           | 일급 함수와 함수 중심의 프로그래밍  |
+| Self             | 프로토타입 기반의 동적인 객체 모델  |
+
+Eich가 특히 언급한 것은 Self의 프로토타입과 Scheme의 일급 함수다. 프로토타입으로 다른 객체의 속성을 찾아 쓸 수 있고, 함수는 값처럼 변수에 담거나 다른 함수에 넘길 수 있다.
+
+두 언어가 어디에 쓰였고 그 환경에서 어떤 선택을 했는지 정리해보면 다음과 같다.
+
+| C++                            | JavaScript                    |
+| ------------------------------ | ----------------------------- |
+| 시스템 자원을 직접 제어        | 웹 페이지의 동적인 조작       |
+| 사용자 정의 타입을 통한 추상화 | 런타임에서 유연한 객체 구성   |
+| 객체의 메모리 배치와 수명 제어 | 객체 메모리 관리의 자동화     |
+| 타입이 복사 의미론을 정의      | 객체의 정체성을 유지하고 공유 |
+
+C++에서는 복사한 좌표를 원본과 따로 바꿀 수 있다. JavaScript에서 화면에 있는 버튼을 찾아 수정할 때는 여러 코드가 같은 버튼을 가리킬 수 있다는 점이 중요하다.
+
+이 차이가 실제 코드에서 어떻게 보이는지 주소 객체로 비교해보자.
+
+### 값 중심의 객체 모델과 객체 정체성
+
+C++에서는 다른 객체를 멤버로 직접 넣을 수 있다. 아래에서는 `User` 안에 `Address`가 값으로 들어 있다.
+
+```cpp
+struct Address {
+    int postalCode;
+};
+
+struct User {
+    int age;
+    Address address;
+};
+```
+
+이렇게 `User` 안에 직접 들어 있는 `Address`를 하위 객체(Subobject)라고 한다.
+
+```cpp
+User a{30, {12345}};
+User b = a;
+```
+
+여기서 컴파일러가 만든 `User`의 복사 생성자가 멤버를 하나씩 복사한다. 그래서 `b.address.postalCode`를 바꿔도 `a.address.postalCode`는 그대로다. `Address` 안에 또 다른 객체가 값으로 들어 있다면 그 객체도 복사된다. 포인터로 들어 있다면 주소값을 복사하므로 같은 객체를 가리킨다.
+
+JavaScript에서는 두 객체에 같은 `address`를 넣어 각각의 속성으로 접근할 수 있다.
+
+```javascript
+const address = {
+  postalCode: 12345,
+};
+
+const userA = { address };
+const userB = { address };
+```
+
+`userA`와 `userB`는 따로 만들었지만 `userA.address`와 `userB.address`는 같은 객체다. 한쪽에서 우편번호를 바꾸면 다른 쪽에서도 바뀐 값이 보인다.
+
+![C++의 값 의미론과 JavaScript의 객체 정체성](./11-object-model.svg)
+
+객체의 정체성(Object Identity)은 두 곳에서 실제로 같은 객체를 가리키는지를 뜻한다. 속성에 들어 있는 값이 똑같아도 객체를 두 번 만들면 서로 다른 객체다.
+
+```javascript
+const a = { value: 100 };
+const b = { value: 100 };
+const c = a;
+
+a === b; // false
+a === c; // true
+```
+
+`a`와 `b`는 각각 만들었으니 서로 다른 객체다. `c`는 `a`가 가리키던 객체를 그대로 가리킨다.
+
+그래서 `const c = a`를 한 뒤 `c.value`를 바꾸면 `a.value`를 읽을 때도 바뀐 값이 나온다.
+
+이 동작이 웹 브라우저에서 어떻게 쓰이는지 버튼 하나를 가지고 살펴보자.
+
+### DOM을 복사하지 않고 참조해야 하는 이유
+
+DOM에서는 화면 위에 이미 붙어 있는 요소를 찾아서 수정하는 일이 자주 있다.
+
+예를 들어 버튼의 글자를 바꾸는 함수를 만든다고 해보자.
+
+```javascript
+const button = document.querySelector('button');
+
+function changeText(element) {
+  element.textContent = 'Clicked';
+}
+
+changeText(button);
+```
+
+`changeText(button)`을 호출하면 함수 안의 `element`가 화면에 있는 그 버튼을 가리킨다.
+
+그래서 `element.textContent`를 바꾸면 같은 버튼의 글자가 화면에서 바뀐다.
+
+만약 객체를 변수에 넣을 때마다 새 객체를 만들도록 설계했다면 어떨까?
+
+```javascript
+const button = document.querySelector('button');
+const copied = button;
+```
+
+지금의 JavaScript에서는 `copied`도 기존 버튼을 가리킨다. 만약 이 대입이 새 버튼을 만드는 동작이었다면, `copied`의 글자를 바꿔도 화면 위의 원래 버튼은 그대로일 수 있다.
+
+![DOM 노드의 참조 공유와 복제 비교](./12-dom-copy.svg)
+
+새 버튼을 만들려면 메모리도 들고, 버튼에 연결된 것들을 어디까지 가져갈지도 정해야 한다.
+
+DOM 노드에는 화면에 보이는 글자 외에도 자식 요소, 문서에서의 위치, 클릭할 때 실행할 함수 등이 연결될 수 있다.
+
+예를 들어 버튼을 복제할 때 다음과 같은 선택이 생긴다.
+
+| 복제 대상     | 고려해야 할 문제                                   |
+| ------------- | -------------------------------------------------- |
+| 자식 노드     | 하위 트리까지 복제해야 하는가?                     |
+| 부모 노드     | 기존 문서에 연결해야 하는가?                       |
+| 이벤트 리스너 | 등록된 콜백도 복제해야 하는가?                     |
+| 내부 상태     | 브라우저가 관리하는 상태도 복제해야 하는가?        |
+| 객체 정체성   | 복사본은 기존 요소와 동일한 요소인가?              |
+| 메모리        | 하위 노드의 수에 따라 할당 비용이 증가하지 않는가? |
+
+DOM에서는 같은 노드를 가리키는 대입과 별도로, 새 노드를 만드는 `cloneNode()`를 제공한다.
+
+```javascript
+const original = document.querySelector('.container');
+
+const shallow = original.cloneNode(false);
+const deep = original.cloneNode(true);
+```
+
+`false`를 넘기면 요소만 복제하고, `true`를 넘기면 그 아래에 들어 있는 자식도 함께 복제한다. 복사한 노드를 화면에서 쓰려면 문서에 붙여야 한다.
+
+클릭에 반응하게 하려면 `addEventListener()`로 등록했던 리스너를 새 노드에도 붙여야 한다. Canvas에 그려 둔 그림도 새 Canvas에 따로 그려야 한다. [MDN의 `cloneNode()` 설명](https://developer.mozilla.org/en-US/docs/Web/API/Node/cloneNode)
+
+같은 버튼처럼 보이게 만들더라도 어디까지 가져올지는 복제 API가 정한다. 자식 요소를 복제하는 것과 클릭 동작을 옮기는 일에도 각각 다른 규칙이 있다.
+
+앞에서 본 Chromium의 `base::Value`도 새 값이 필요할 때 `Clone()`을 호출하도록 했다.
+
+두 예제 모두 코드를 읽을 때 기존 객체를 쓰는 곳과 새 객체를 만드는 곳을 구분할 수 있다.
+
+언어가 만들어진 배경에서 확인되는 것은 Self가 JavaScript의 객체 모델에 영향을 주었다는 점이다. 버튼 예제는 오늘날 그 모델이 DOM을 다룰 때 어떻게 쓰이는지 보여준다.
+
+### 왜 JavaScript는 깊은 복사를 기본 동작으로 삼지 않을까?
+
+버튼처럼 브라우저가 관리하는 객체를 빼고, 우리가 직접 만든 일반 객체만 보더라도 복사할 때 정할 일이 있다.
+
+```javascript
+const settings = {
+  theme: 'dark',
+};
+
+const original = {
+  userSettings: settings,
+  defaultSettings: settings,
+};
+
+original.self = original;
+```
+
+위 코드에서는 `userSettings`와 `defaultSettings`가 같은 설정을 가리킨다. `self`를 따라가면 다시 `original`로 돌아온다.
+
+![공유 참조와 순환 참조가 존재하는 객체 그래프](./13-object-graph.svg)
+
+복사본에서도 두 설정이 같은 객체를 가리켜야 할까? `self`를 만날 때마다 새 객체를 만들면 끝없이 같은 곳을 돌게 된다. 깊은 복사는 데이터를 옮기면서 이런 연결도 어떻게 이어줄지 정해야 한다.
+
+함수가 기억하고 있는 변수나 DOM 노드가 붙어 있는 문서까지 떠올려보면, 모든 객체를 똑같은 규칙으로 복제하기는 어렵다.
+
+어디까지 복제하느냐에 따라 필요한 시간과 공간도 달라진다.
+
+| 연산      | 일반적인 비용                               |
+| --------- | ------------------------------------------- |
+| 객체 대입 | O(1), 객체 값 전달                          |
+| 얕은 복사 | O(P), 복사하는 자체 속성 수                 |
+| 깊은 복사 | 복제 대상 객체 그래프 및 데이터 크기에 비례 |
+
+대입하거나 함수에 넘길 때마다 안쪽 객체까지 복제한다면, 짧은 코드 한 줄이 큰 배열이나 여러 객체를 새로 만드는 작업으로 이어질 수 있다.
+
+JavaScript에서는 대입으로 같은 객체를 가리킬 수 있다. 바깥 객체만 새로 만들 때는 전개 구문을 쓰고, 이 예제처럼 안쪽 객체와 그 연결도 복제하려면 `structuredClone()`을 쓸 수 있다.
+
+```javascript
+const a = original; // 객체 공유
+const b = { ...original }; // 외부 객체 생성
+const c = structuredClone(original); // 지원되는 객체 그래프 복제
+
+b.self === original; // true
+c.self === c; // true
+```
+
+전개 구문은 `self`에 들어 있던 값을 그대로 옮기므로 `b.self`는 여전히 원본을 가리킨다. `structuredClone()`은 이 연결도 복사본에 맞게 이어서 `c.self`가 `c`를 가리키게 한다. `c.userSettings === c.defaultSettings`도 `true`다. 복사본 안에서 두 속성이 새 설정 객체 하나를 함께 쓰기 때문이다. [HTML 표준의 `structuredClone()`](https://html.spec.whatwg.org/multipage/structured-data.html#dom-structuredclone)
+
+### GC는 객체의 공유를 어떻게 뒷받침할까?
+
+여러 곳에서 같은 객체를 쓴다면 그 객체를 언제 정리할지도 생각해봐야 한다.
+
+앞의 C++ `Buffer` 예제에서는 두 객체가 같은 메모리를 자기 것처럼 해제하려다 문제가 생겼다. 같은 자원을 쓰기로 했다면 누가 마지막에 정리할지 정해야 했다.
+
+JavaScript의 일반 객체는 엔진이 관리한다. 아직 어떤 코드에서 객체를 찾아 쓸 수 있다면 유지하고, 접근할 길이 사라지면 가비지 컬렉션(GC)으로 정리할 수 있다.
+
+```javascript
+let a = {
+  settings: {
+    theme: 'dark',
+  },
+};
+
+let b = { ...a };
+
+a = null;
+```
+
+`a = null`로 한 경로를 끊어도 `b.settings`로 설정 객체를 계속 읽을 수 있다. 그래서 그 설정은 아직 정리할 대상이 아니다.
+
+여러 객체가 같은 데이터를 쓰더라도 어느 한쪽에서 다 썼다고 직접 메모리를 해제할 필요가 없다.
+
+그런데 메모리를 계속 쓸 수 있다는 것과, 한쪽에서 값을 바꿨을 때 다른 쪽에 보인다는 것은 별개의 문제다.
+
+`settings`를 함께 쓰고 있다면 아래처럼 테마를 바꿀 때 그 변경도 공유된다.
+
+```javascript
+b.settings.theme = 'light';
+```
+
+다른 객체가 여전히 같은 `settings`를 가리키고 있다면 그쪽에서 읽어도 테마는 `light`다.
+
+JavaScript에서 깊은 복사를 쓰는 이유 중 하나는 이런 변경의 영향을 나누기 위해서다. 한 화면에서 편집하는 설정을 다른 화면에서는 계속 원래 값으로 보여줘야 한다면, 편집하는 쪽에 별도의 객체가 필요하다.
+
+---
+
+## 복사할 때 무엇부터 정해야 할까?
+
+처음에는 C++의 복사 생성자를 학습하면서 JavaScript의 얕은 복사와 깊은 복사를 조금 더 깊이 이해하고 싶었다.
+
+하지만 두 언어의 복사 방식을 비교하고 Chromium의 실제 소스 코드를 살펴보면서, 복사를 단순히 데이터의 복제 범위에 관한 문제로만 바라보기는 어렵다는 생각이 들었다.
+
+### 같은 복사라는 개념, 서로 다른 책임
+
+C++과 JavaScript 모두 객체를 공유하거나 독립적으로 생성할 수 있다.
+
+차이는 그러한 동작을 제공하는 방식과 개발자가 책임져야 하는 범위에 있다.
+
+C++은 사용자 정의 타입이 기본 타입처럼 동작할 수 있도록 복사 생성자를 제공한다. 객체 내부에 다른 객체를 값으로 포함할 수도 있고, 포인터를 통해 외부 자원을 관리할 수도 있다.
+
+그렇기 때문에 복사를 정의하는 과정에서 자원의 소유권과 수명을 함께 고려해야 한다.
+
+반면 JavaScript는 객체의 정체성을 기반으로 데이터를 공유하며, 일반 객체의 수명은 엔진이 관리한다.
+
+이러한 방식은 웹 페이지에서 이미 존재하는 객체에 접근하고 동적으로 조작하는 데 적합하다. 하지만 객체를 공유하는 것이 자연스러운 만큼 의도하지 않은 상태 변경도 발생하기 쉽다.
+
+| 설계 관점          | C++                            | JavaScript                           |
+| ------------------ | ------------------------------ | ------------------------------------ |
+| 객체 모델          | 값과 참조 의미론을 선택        | 객체 정체성을 기반으로 공유          |
+| 복사 정책          | 타입이 정의                    | 복제 연산을 통해 선택                |
+| 메모리 수명        | RAII, 소유권, 스마트 포인터    | GC와 도달 가능성                     |
+| 복사의 주요 관심사 | 자원의 독립성 및 소유권        | 상태의 독립성과 참조 관계            |
+| 잘못된 복사의 결과 | Double Free, UAF, 메모리 누수  | 의도하지 않은 상태 변경, 메모리 누수 |
+| 성능 최적화        | 이동, 공유 소유권, 비소유 참조 | Structural Sharing, 참조 비교        |
+
+각 언어가 제공하려는 추상화와 자원 관리 방식이 다르기 때문에 복사에 대한 책임도 달라진다.
+
+### Chromium 사례에서 찾은 복사의 기준
+
+Chromium의 소스 코드에서는 객체마다 필요한 동작에 맞춰 복사 범위를 정한다.
+
+흥미로운 점은 각각의 구현이 다르지만 공통적인 설계 순서를 발견할 수 있다는 것이다. 예를 들어 `Pickle`은 원본이 사라진 뒤에도 내용을 읽어야 해서 버퍼를 따로 만든다. `DrainableIOBuffer`는 같은 버퍼에서 다음에 읽을 위치만 바꾸면 되므로, 버퍼를 공유하고 `scoped_refptr`로 수명을 유지한다.
+
+**객체를 쓰는 쪽에 어떤 동작을 보장해야 하는지 먼저 정한다. 그다음 그 동작에 맞는 복사 방식을 선택한다.**
+
+### 프론트엔드에서 복사를 다시 생각해보면
+
+프론트엔드 개발을 돌이켜 보면, 기존에는 React에서 불변성을 유지해야 한다는 이유로 객체를 복사하는 것에 집중했다.
+
+하지만 불변성을 유지하는 것과 모든 데이터를 독립적으로 소유하는 것은 서로 다른 개념이다.
+
+```javascript
+const state = {
+  user: { name: '이전 이름' },
+  posts: [{ title: '첫 글' }],
+};
+
+const nextState = {
+  ...state,
+  user: { ...state.user, name: '새 이름' },
+};
+
+state.user.name; // '이전 이름'
+nextState.user.name; // '새 이름'
+state.posts === nextState.posts; // true
+```
+
+이전 상태에 영향을 주지 않기 위해 변경되는 경로의 객체를 새로 생성하되, 변경되지 않은 객체는 기존 참조를 활용한다. 위 예제에서는 사용자 이름을 바꿔도 이전 이름을 그대로 읽을 수 있고, 게시글 목록은 두 상태가 같은 배열을 사용한다.
+
+이러한 Structural Sharing은 메모리 사용량과 객체 할당 비용을 줄일 수 있으며, 참조 동등성을 활용한 렌더링 최적화에도 도움이 된다.
+
+Chromium의 참조 카운팅은 공유하는 객체를 언제까지 유지할지를 다룬다. React의 구조적 공유는 상태를 바꿀 때 어느 부분을 새로 만들지를 다룬다. 두 사례를 보면서 다음과 같은 설계 질문은 공통으로 해볼 수 있었다.
+
+- 독립적인 객체가 반드시 필요한가?
+- 기존 데이터를 안전하게 공유할 수 있는가?
+- 복제에 따른 비용은 충분히 정당화되는가?
+- 개발자가 잘못된 복사 방식을 선택하지 않도록 API를 설계할 수 있는가?
+
+이러한 질문은 C++뿐 아니라 JavaScript와 TypeScript에서 객체, 상태, 인터페이스를 설계할 때도 충분히 적용할 수 있다.
+
+앞으로는 객체를 복사해야 하는 상황에서 얕은 복사와 깊은 복사 중 무엇을 사용할 것인지를 먼저 고민하기보다, 복사를 통해 무엇을 보장하려는지부터 생각해야겠다는 결론에 도달했다.
+
+복사본이 독립적이어야 한다면 필요한 부분을 복제하고, 동일한 자원을 사용하는 것이 자연스럽다면 공유하면 된다. 복제 비용이 크다면 이를 명시적인 API로 표현할 수도 있다.
+
+> **복사 방식을 정할 때는 어떤 데이터를 따로 바꿀 수 있어야 하는지, 공유하는 자원은 누가 유지하는지, 그 과정에서 얼마만큼의 비용이 드는지를 함께 결정하게 된다.**
+
+## References
+
+- [cppreference — Copy constructor](https://en.cppreference.com/w/cpp/language/copy_constructor.html)
+- [cppreference — Rule of Three/Five/Zero](https://en.cppreference.com/w/cpp/language/rule_of_three.html)
+- [Bjarne Stroustrup — A History of C++](https://www.stroustrup.com/hopl2.pdf)
+- [Chromium — pickle.h](https://source.chromium.org/chromium/chromium/src/+/main:base/pickle.h)
+- [Chromium — pickle.cc](https://source.chromium.org/chromium/chromium/src/+/main:base/pickle.cc)
+- [Chromium — scoped_refptr.h](https://source.chromium.org/chromium/chromium/src/+/main:base/memory/scoped_refptr.h)
+- [Chromium — ref_counted.h](https://source.chromium.org/chromium/chromium/src/+/main:base/memory/ref_counted.h)
+- [Chromium — io_buffer.h](https://source.chromium.org/chromium/chromium/src/+/main:net/base/io_buffer.h)
+- [Chromium — io_buffer.cc](https://source.chromium.org/chromium/chromium/src/+/main:net/base/io_buffer.cc)
+- [Chromium — values.h](https://source.chromium.org/chromium/chromium/src/+/main:base/values.h)
+- [Chromium — values.cc](https://source.chromium.org/chromium/chromium/src/+/main:base/values.cc)
+- [JavaScript: The First 20 Years — Allen Wirfs-Brock, Brendan Eich](https://zenodo.org/records/4960086)
+- [Brendan Eich — JavaScript History](https://brendaneich.com/tag/history/)
+- [TanStack Query — Render optimizations](https://tanstack.com/query/latest/docs/framework/react/guides/render-optimizations)
+
+<details>
+<summary>Chromium 코드 발췌 라이선스</summary>
+
+발췌 코드의 저작권은 The Chromium Authors에 있다. 원본 파일의 저작권 연도는 io_buffer.cc 2011년, pickle.cc와 values.h 및 values.cc 2012년, scoped_refptr.h 2017년이다.
+
+```text
+// Copyright 2015 The Chromium Authors
+//
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are
+// met:
+//
+//    * Redistributions of source code must retain the above copyright
+// notice, this list of conditions and the following disclaimer.
+//    * Redistributions in binary form must reproduce the above
+// copyright notice, this list of conditions and the following disclaimer
+// in the documentation and/or other materials provided with the
+// distribution.
+//    * Neither the name of Google LLC nor the names of its
+// contributors may be used to endorse or promote products derived from
+// this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+// "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+// LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+// A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+// OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+// SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+// LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+// DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+// THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+</details>

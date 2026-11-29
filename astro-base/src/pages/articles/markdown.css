@@ -154,7 +154,7 @@
 }
 
 .blog-content img {
-  @apply my-8 border border-border;
+  @apply my-8 h-auto w-full border border-border;
 }
 
 .blog-content img.request-diagram {
