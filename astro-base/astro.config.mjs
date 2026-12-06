@@ -5,6 +5,9 @@ import sitemap from '@astrojs/sitemap';
 import tailwindcss from '@tailwindcss/vite';
 import { defineConfig, fontProviders } from 'astro/config';
 import rehypeMermaid from 'rehype-mermaid';
+import rehypeSlug from 'rehype-slug';
+import rehypeAutolinkHeadings from 'rehype-autolink-headings';
+import remarkGfm from 'remark-gfm';
 
 import react from '@astrojs/react';
 import { fileURLToPath } from 'node:url';
@@ -55,8 +58,6 @@ const notesAssets = {
   },
 };
 
-// import cloudflare from '@astrojs/cloudflare';
-
 // https://astro.build/config
 export default defineConfig({
   site: siteOrigin(),
@@ -68,16 +69,15 @@ export default defineConfig({
       noExternal: ['motion', 'framer-motion', 'motion/react'],
     },
   },
-  // adapter: cloudflare(),
   markdown: {
     syntaxHighlight: {
       type: 'shiki',
       excludeLangs: ['mermaid', 'math'],
     },
-    remarkPlugins: ['remark-gfm', remarkNoteExcerpt],
+    remarkPlugins: [remarkGfm, remarkNoteExcerpt],
     rehypePlugins: [
-      'rehype-slug',
-      ['rehype-autolink-headings', { behavior: 'wrap' }],
+      rehypeSlug,
+      [rehypeAutolinkHeadings, { behavior: 'wrap' }],
       rehypeMermaid,
     ],
     shikiConfig: {
