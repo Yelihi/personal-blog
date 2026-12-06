@@ -73,6 +73,18 @@ const fallback = {
       'https://unsplash.com/photos/fixture?utm_source=yelihi_notes&utm_medium=referral',
   },
 };
+// Keep the remote-cover fixture visible on the four-item homepage.
+const remoteArticle = path.join(
+  fixture,
+  'src/content/articles/infra/mac-mini-server/index.mdx'
+);
+await writeFile(
+  remoteArticle,
+  (await readFile(remoteArticle, 'utf8')).replace(
+    /^date:.*$/m,
+    "date: '2099.01.01'"
+  )
+);
 await writeFile(
   path.join(fixture, 'src/content/articles/test-local-priority.mdx'),
   `---\ntitle: Local cover priority\nexcerpt: Fixture\ndate: '2000.01.01'\ncategory: Test\ncoverImage: ../notes/cover-0.png\nunsplashCover: ${JSON.stringify(fallback)}\n---\nLocal cover wins.\n`
