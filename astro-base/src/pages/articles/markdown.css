@@ -47,6 +47,10 @@
   @apply text-foreground underline underline-offset-2 hover:text-muted-foreground transition-colors;
 }
 
+.blog-content :is(h1, h2, h3) a {
+  text-decoration: none;
+}
+
 .blog-content code {
   @apply bg-secondary px-1.5 py-0.5 rounded-sm text-sm font-mono;
 }
