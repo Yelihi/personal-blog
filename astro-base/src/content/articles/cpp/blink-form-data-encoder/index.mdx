@@ -1,0 +1,353 @@
+---
+title: '서드파티 form-data 의 CRLF 취약점 보고서를 통한 blink 의 FormData 인코딩 과정 살펴보기'
+excerpt: 'npm form-data의 CRLF 취약점 보고서를 읽고, Blink의 C++ 인코더가 필드 이름과 파일명을 multipart 헤더에 어떻게 기록하는지 살펴본다.'
+date: '2026.12.09'
+category: 'C++'
+coverImage: './image1.png'
+readTime: '10 min read'
+tags: ['C++', 'Blink', 'FormData', 'multipart/form-data', 'CRLF']
+description: 'CVE-2026-12143을 출발점으로 WHATWG HTML의 multipart 규칙과 Blink FormDataEncoder의 줄바꿈 정규화 및 바이트 이스케이프를 비교한다.'
+---
+
+import Callout from '@/components/Callout.astro';
+
+최근에 Github Advisory Database 내 등록 이슈들 중 현재 레포지토리에서 설치된 의존성과 관련된 이슈가 있다면(High, Critical) issue 나 codex 가 직접 PR 을 올려주도록 도와주는 스크립트를 집 맥미니에서 5분 주기로 실행을 하고 있다.
+
+> [security monitor](https://github.com/Yelihi/security-monitor)
+
+각각의 이슈들에 대해서 PR 이 올라오게 되면 어떠한 문제때문에 version 을 변경해야하는지 이유가 올라오는데, 보다보면 이런 라이브러리도 있었나 싶은 부분도 있었다. 아무래도 직접적으로 설치해서 사용하는 라이브러리가 의존하는 라이브러리라면 내가 모를 수 있다.
+
+이번에 'form-data' 역시 그러했는데, 익숙치 않았던 이유는 사실 이미 node.js 에서는 명세에 맞는 FormData 가 구현이 되어있고 이를 사용하는것을 권장하고 있기에 따로 서드파티를 사용할 이유를 몰랐었고, 조사를 해보니 결국은 호환성 문제로서 특정 라이브러리에서는 사용중이라고 한다.
+
+CVE-2026-12143 으로 등록된 form-data: CRLF injection in form-data via unescaped multipart field names and filenames 는 보안과 관련된 이슈였기에 High 의 Serverity 측정이 되었으며, 만일 해당 form-data 를 사용한다면 반드시 patch 를 진행하도록 해야한다.
+
+## 어떤부분이 보안에 이슈가 되었던 걸까
+
+설명문의 요약을 보면
+
+> `form-data` builds multipart/form-data request bodies. Through v4.0.5, the field name passed to FormData#append and the filename option are concatenated directly into the Content-Disposition header with no escaping of CR (\r), LF (\n), or ". An application that uses untrusted input as a field name or filename therefore lets an attacker terminate the header line and either inject additional headers or smuggle whole additional multipart parts into the request the application forwards to a backend.
+
+<br />
+
+- CRLF 인젝션 취약
+- 개행 문자 `\r`, `\n`, `"` 에 대한 이스케이프 처리가 되어있지 않음
+- 다만 악용할 경우에 해당하는 조건부 취약점
+
+즉, 이스케이프 문제이고 append 되어야 할 Content-Disposition 말고 다른 header 삽입이 가능해질 수 있다.
+
+```js
+form.append('contact"email', 'user@example.com');
+```
+
+여기서는 헤더 구조와 데이터의 경계가 어디인지 보기 위해 큰따옴표 하나만 필드 이름에 넣었다. 이스케이프를 빠뜨리면 파서가 입력의 큰따옴표를 `name` 값의 끝으로 읽을 수 있다. CR과 LF도 원시 바이트로 헤더에 남으면 줄 구분으로 해석될 수 있다. 실제 영향은 수신 파서가 그 본문을 어떻게 처리하는지에 따라 달라진다.
+
+## WHATWG HTML 명세의 인코딩 규칙
+
+[WHATWG multipart/form-data enconding alforithm](https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#multipart-form-data) 에서는 오직 3개의 문자만 퍼센트 인코딩(Percent-encoding)으로 치환한다.
+
+> For field names and filenames for file fields, the result of the encoding in the previous bullet point must be escaped by replacing any 0x0A (LF) bytes with the byte sequence `%0A`, 0x0D (CR) with `%0D` and 0x22 (") with `%22`. The user agent must not perform any other escapes.
+
+- `\r`(CR) : `%0D`
+- `\n`(LF) : `%0A`
+- `"`(큰따옴표) : `%22`
+
+
+<Callout theme="warning" title="왜 encodeURIComponent를 사용하지 않는가">
+일반 URL 인코딩을 쓰면 한글이나 공백, 특수문자까지 모두 퍼센티지 문자로 변경되기 떄문에 기존 파일명이나 필드명 호환성이 깨지게 된다.
+</Callout>
+
+실제로 chromium 내 form-data-encoder 에서는 해당 명세 기반으로 3가지 문자만 퍼센치 인코딩을 진행하고 있다.
+
+요는, 라이브러리 form-data 역시 명세대로 변경하면 (그리고 실제로 변경하였고) injection 문제에서 벗어날 수 있다.
+
+파일명 `report"draft.pdf`를 넣었을 때 `Content-Disposition`에 기록되는 차이를 보면 다음과 같다.
+
+- 이스케이프 전
+
+```text
+Content-Disposition: form-data; name="file"; filename="report"draft.pdf"
+```
+
+- 이스케이프 후
+
+```text
+Content-Disposition: form-data; name="file"; filename="report%22draft.pdf"
+```
+
+예시를 큰따옴표 하나로 줄인 이유는 입력에서 온 문자와 인코더가 붙인 구분자를 쉽게 구별하기 위해서다. 파일명 안의 큰따옴표는 `%22`로 기록하고, 인코더가 값의 시작과 끝에 붙이는 큰따옴표는 그대로 둔다. 파일명 안의 CR과 LF도 각각 `%0D`, `%0A`로 기록되므로 파트 헤더를 끝내는 실제 줄바꿈 바이트와 구별된다.
+
+## chromium 의 실제 FormDataEncoder
+
+![실제 실행 흐름도](./chromium-formdata-flow.png)
+
+하나 궁금했었던 것은 boundary 처리를 한다는 것이 있었는데, 이게 무슨 말인가 싶어서 chromium 코드를 살펴봐야겠다 생각이 들었다.
+
+앞서 node.js 에서 이미 명세기반의 FormData 를 제공하고있고, 이는 blink 내에서도 마찬가지이다. 라이브러리 form-data 와 달리 c++ 로 선언 및 정의 되어있을 인코더를 한번 검색하여 살펴보았다.
+
+- JavaScript 요청의 본문 타입을 확인한다. [`request.cc`](https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/core/fetch/request.cc)
+- multipart 인코딩의 실행 순서를 관리한다. [`form_data.cc`](https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/core/html/forms/form_data.cc)
+- multipart 형식의 바이트를 생성한다. [`form_data_encoder.cc`](https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/platform/network/form_data_encoder.cc)
+- 인코딩된 데이터와 파일 정보를 관리한다. [`encoded_form_data.cc`](https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/platform/network/encoded_form_data.cc)
+
+우선 chromium 은 클라이언트로부터 데이터를 담은 요청이 들어올 떄(fetch -> request), 서버에 알맞게 전달하기 위한 헤더와 본문을 먼저 체크 후 생성하여 네트워크 전송을 진행한다. 이 과정에서 form_data.cc, form_data_encoder.cc 의 처리 단계가 진행된다.
+
+여기서 살펴보고자 할 FormDataEncoder 는 실제 데이터를 다루는 것이 아니라, 네트워크에 전달할 header 와 body 를 규격에 맞게 정돈해주는 역할을 책임지고 있다. 그렇다면 한번 단계별로 살펴보도록 하자.
+
+### 1. GenerateUniqueBoundaryString()
+
+```cpp
+String FormDataEncoder::GenerateUniqueBoundaryString() {
+  // kAlphaNumericEncodingMap의 64개 항목은 생략했다.
+  constexpr std::string_view kPrefix = "----WebKitFormBoundary";
+  constexpr size_t kRandomSuffixCharacters = 16;
+  constexpr size_t kBufferSize = kPrefix.size() + kRandomSuffixCharacters;
+
+  StringBuffer<LChar> boundary_buffer(static_cast<wtf_size_t>(kBufferSize));
+  auto [prefix, suffix] = boundary_buffer.Span()
+                              .template first<kBufferSize>()
+                              .split_at<kPrefix.size()>();
+
+  prefix.copy_from(base::as_byte_span(kPrefix));
+
+  std::array<uint8_t, kRandomSuffixCharacters> random_bytes;
+  base::RandBytes(random_bytes);
+  for (uint8_t& c : random_bytes) {
+    c = kAlphaNumericEncodingMap[c & 0x3F];
+  }
+  suffix.copy_from(random_bytes);
+
+  return String::Adopt(boundary_buffer);
+}
+```
+
+FormData::EncodeMultiPartFormData() 호출 시 위 함수를 호출하게 되는데, 이 함수의 역할은 앞서 내가 궁금해한 Boundary 를 생성하는 함수다. (사실 가장 처음에 알게될 줄은 몰랐다.)
+
+생성된 바운더리는 고정 접두사 `---WebKitFormBoundary` 뒤에 무작위 바이트 16개를 더한 37자의 string 이다.
+
+```text
+----WebKitFormBoundaryAb12Cd34Ef56Gh78
+```
+
+<Callout theme="warning" title="하나의 multipart 요청에는 동일한 boundary 를 사용">
+요청하는 파일 수와 관계없이 한 번의 EncodeMultiPartFormData() 의 호출에서는 하나의 boundary 만 사용하게 된다.
+</Callout>
+
+> 참고로 위 코드에서는 c++ 의 문법 여러 요소가 활용되었는데 이는 추후에 좀 더 분석해보자
+
+### 2. BeginMultiPartHeader()
+
+```cpp
+void FormDataEncoder::BeginMultiPartHeader(Vector<char>& buffer,
+                                           const String& boundary,
+                                           const std::string& name) {
+  AddBoundaryToMultiPartHeader(buffer, boundary); // 이미 정해진 (아까 생성한) boundary 를 사용해서 새 파트 시작을 알림.
+
+  // FIXME: This loses data irreversibly if the input name includes characters
+  // you can't encode in the website's character set.
+  Append(buffer, "Content-Disposition: form-data; name=\"");
+  AppendQuotedString(buffer, name, kNormalizeCRLF); // 여기서 NormalizeCRLF 를 해서 퍼센테지로 변경
+  buffer.push_back('"');
+}
+```
+
+말 그대로 헤더의 시작 부분을 작성하게 된다. 참조로 받은 buffer 에 직접 기입하면서
+
+```text
+------WebKitFormBoundaryAb12Cd34Ef56Gh78
+Content-Disposition: form-data; name="file"
+```
+
+위처럼 기입이 되는데, 여기서 file 은 실제 파일 이름이 아니라 사용자가 append 로 넣은 name 이다. (필드 이름)
+
+<Callout theme="note" title="AddBoundaryToMultiPartHeader">
+해당 메서드는 이미 지정된 boundary 앞에 `--` 를 추가하고 뒤에 CRLF를 추가한다.
+
+```text
+------WebKitFormBoundaryAb12Cd34Ef56Gh78\r\n
+```
+
+즉, 헤더와 본문의 boundary 값은 동일하진 않다.
+</Callout>
+
+### 3. AddFilenameToMultiPartHeader()
+
+```cpp
+void FormDataEncoder::AddFilenameToMultiPartHeader(Vector<char>& buffer,
+                                                   const TextEncoding& encoding,
+                                                   const String& filename) {
+  Append(buffer, "; filename=\"");
+  AppendQuotedString(
+      buffer, encoding.Encode(filename, UnencodableHandling::kXmlCharRef),
+      kDoNotNormalizeCRLF);
+  buffer.push_back('"');
+}
+```
+
+해당 메서드는 form_data.cc 내에서 현재 Entry 가 파일인지 아닌지에 따라서 호출이 결정되는데, 파일이라 판단되면 위 메서드가 호출이 된다.
+
+말 그대로 파일명을 header 에 추가를 해준다.
+
+<Callout theme="note" title="필드 이름과 파일명의 줄바꿈 처리 차이">
+
+`BeginMultiPartHeader()`와 `AddFilenameToMultiPartHeader()`는 모두 `AppendQuotedString()`을 호출한다. 필드 이름에는 `kNormalizeCRLF`를 전달해 단독 CR이나 LF를 CRLF로 맞춘 뒤 이스케이프한다. 파일명에는 `kDoNotNormalizeCRLF`를 전달해 원래 줄바꿈 구성을 유지한 채 각 CR과 LF를 이스케이프한다. 예를 들어 단독 LF는 필드 이름에서 `%0D%0A`, 파일명에서 `%0A`가 된다.
+
+이 차이는 WHATWG HTML 명세의 처리 순서에서 나온다. 명세는 먼저 엔트리의 필드 이름과 텍스트 값에 있는 줄바꿈을 CRLF로 맞춘다. 파일명은 이 정규화 단계의 대상에서 빠진다. 이후 헤더에 들어가는 필드 이름과 파일명에는 같은 바이트 이스케이프 규칙을 적용한다. Blink는 이 공통 로직을 한곳에 두고, 앞 단계의 줄바꿈 정규화 규칙을 호출부에서 모드로 지정한다. [WHATWG HTML의 multipart 인코딩 알고리즘](https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#multipart-form-data)
+
+</Callout>
+
+```text
+------WebKitFormBoundaryAb12Cd34Ef56Gh78
+Content-Disposition: form-data; name="file"; filename="%22photo.png"
+```
+
+### 4. AddContentTypeToMultiPartHeader()
+
+```cpp
+void FormDataEncoder::AddContentTypeToMultiPartHeader(Vector<char>& buffer,
+                                                      const String& mime_type) {
+  Append(buffer, "\r\nContent-Type: ");
+  Append(buffer, mime_type.Utf8());
+}
+```
+
+파일의 MIME Type 을 헤더에 추가한다. 호출 전에 form_data.cc 에서 먼저 파일의 type() 이 비어있는지 확인한다.
+
+| 조건 | Content-Type |
+| --- | --- |
+| 이미지 PNG | `image/png` |
+| 이미지 JPEG | `image/jpeg` |
+| PDF 문서 | `application/pdf` |
+| MIME Type이 비어 있음 | `application/octet-stream` |
+
+mime_type 을 utf8 바이트로 변환하여 버퍼에 추가한다.
+
+```text
+------WebKitFormBoundaryAb12Cd34Ef56Gh78
+Content-Disposition: form-data; name="file"; filename="photo.png"
+Content-Type: image/png
+```
+
+여기서 content-type 은 직접 파일을 검사해서 체크하는게 아니다. 즉 전달된 type 에 따라 입력되는것이니 이걸 맹신하면 안될것이다.
+
+### 5. FinishMultiPartHeader()
+
+```cpp
+void FormDataEncoder::FinishMultiPartHeader(Vector<char>& buffer) {
+  Append(buffer, "\r\n\r\n");
+}
+```
+
+간단한 메서드인데 CRLF 를 두번 추가해서 Part 의 헤더 영역과 데이터 영역을 분리한다. 여기서 CRLF 를 두번 하는 경우는 빈 줄을 만들어 아예 헤더 영역이 종료되었음을 나타내기 위함이다.
+
+여기까지 진행되면 헤더가 완성된다.
+
+**아 그리고 오해하면 안되는 것이 여기서 말하는 헤더는 multipart 의 header 이고 실제 네트워크 request 의 header 가 아니다. 즉, 헤더라 해도 HTTP Request 내 body 에 들어가는 것이다.**
+
+### 6. 실제 파일 데이터 연결
+
+```cpp
+FormDataEncoder::FinishMultiPartHeader(header);
+
+// Append body
+form_data->AppendData(header);
+if (file) {
+  if (file->HasBackingFile()) {
+    // Do not add the file if the path is empty.
+    if (!file->GetPath().empty())
+      form_data->AppendFile(file->GetPath(), file->LastModifiedTime());
+  } else {
+    form_data->AppendBlob(file->GetBlobDataHandle());
+  }
+} else {
+  std::string encoded_value =
+      Encode(NormalizeLineEndingsToCrLf(entry->Value()));
+  form_data->AppendData(encoded_value);
+}
+form_data->AppendData(base::span_from_cstring("\r\n"));
+```
+
+이제부터는 Encoder 의 역할은 아니다. 실제 데이터를 관리하는 데, 파일 저장 형태가 위 코드로 보면 알 수 있듯이, 3가지 경로로 나뉘게 된다.
+
+- AppendData() : 일반 바이트 데이터
+- AppendFile() : 파일 경로, 범위, 수정 시간 정보
+- AppendBlob() : Blob 데이터 핸들
+
+여기서 해당 Append 과정 역시 실제 파일을 읽고 메모리에 업로드 하는 과정이 아니다. 애초에 1기가가 넘는 데이터라고 하면 이를 메모리에 업로드 하는 것 자체가 너무 비효율적이고,
+chromium 의 경우 인코딩 과정을 3단계로 나눠서 인코딩을 먼저 진행한 다음, 실제 네트워크 요청을 브라우저에서 진행할 때 실제 파일을 읽어가면서 진행하도록 한다.
+
+즉, 일종의 명세를 먼저 만드는 과정이라고 보면 된다.
+
+명세를 만드는 과정에서 위 코드를 보자면 먼저 header 를 바이트 데이터로 메모리에 저장해놓고, 그 이후 AppendFile 을 기반으로 파일 경로나 범위 메타데이터를 저장하고, Blob 기반 요소에는 Blob 데이터 핸들이 저장된다.
+
+### 7. AddBoundaryToMultiPartHeader(true)
+
+마지막에 해당 메서드가 다시 호출되는데, 여기서 is_last_boundary 가 true 로 전달된다.
+
+```cpp
+if (is_last_boundary)
+  Append(buffer, "--");
+```
+
+위 작업을 통해
+
+```text
+------WebKitFormBoundaryAb12Cd34Ef56Gh78--
+```
+
+마지막 boundary 에서 더이상 새로운 Part 가 존재하지 않음을 확인할 수 있다. 이후 EncodedFormData 객체가 반환된다.
+
+### 8. HTTP 요청의 Content-type 구성
+
+위 객체가 반환이 되는 지점은 초기 호출 지점인 `request.cc` 인데 해당 EncodedFormData 가 반환되면, 이후 실제 HTTP 요청의 헤더 구성을 진행한다.
+
+- FormatContentTypeWithBoundary() — HTTP 요청 전체의 Content-Type 구성
+- SizeInBytes() — 본문의 바이트 크기 계산
+- FormDataBytesConsumer — 본문 데이터 소비를 위한 객체 생성
+- BodyStreamBuffer::Create() — 요청 Body Stream 구성
+
+참고로 FormData 를 전송할 때 개발자가 직접 Content-Type 을 지정하지 않는것이 좋은데, 자체적으로 생성이 되는것이 좋기 때문이다.
+
+```https
+Content-Type: multipart/form-data; boundary=----WebKitFormBoundaryAb12Cd34Ef56Gh78
+```
+
+최종적으로는 이러한 구조가 될 것이다.
+
+![HTTP 요청의 Content-Type 및 boundary와 multipart 본문 안의 파트 헤더, 파일 데이터 위치, 종료 boundary](./multipart-request-structure.png)
+
+그림의 `[파일 바이너리 데이터]`는 전송 시 파일 내용이 들어갈 위치다. 디스크 파일을 연결하는 `AppendFile()` 단계에서는 이 위치에 파일 참조를 기록하고, 실제 바이트는 이후 업로드 과정에서 원본 파일을 읽어 보낸다.
+
+<Callout theme="note" title="파일이 여러개라면?">
+보통 formData를 작성할때 append 를 field 에 따라 설정하기에 반복적으로 실행이 되는 편인데, 이런 경우 흐름은 어떻게 될까.
+
+```typescript
+formData.append("username", "kim");
+formData.append("file1", imageFile);
+formData.append("file2", pdfFile);
+```
+
+이럴 경우에 공통적으로 한번 실행되는 단계와 field 마다 반복되는 단계가 있다.
+
+우선 공통적으로 앞서 얘기했듯이 boundary 를 생성하는 GenerateUniqueBoundaryString() 이 한번 실행된다.
+
+이후 각 field 마다 entry 로서 실행된다 가정하면 3회의 순차적으로 entry 실행이 진행되는데, 각 entry 별
+
+- BeginMultiPartHeader() -> AddBoundaryToMultiPartHeader(false) : 멀티파트의 헤더를 구성하기 시작한다
+- FinishMultiPartHeader() : 각 필드에 맞는 헤더 작업이 완료된다
+- AppendData(), AppendFile(), AppendBlog() : 파일여부에 따라서 data 와 file, blob 이 호출된다.
+- (AddContentTypeToMultiPartHeader()) : 파일에 한해서 실행
+
+이렇게 멀티파트의 본문 작업이 완료되면 다시 공통적으로 AddBoundaryToMultiPartHeader(true) 를 통해 하이픈을 바운더리에 추가하고, 최종적으로 마무리한다.
+</Callout>
+
+## 그냥 쉽게 보던 요청서였는데
+
+코드 정리하고, 간단한 설명만 작성했다고 생각했는데도 어느새 글이 길어졌다. 그만큼 실제 서버로 요청하기 전 과정이, 자바스크립트로는 fetch 한번의 실행이겠지만 실 서버까지의 전달 과정은 많은 단계를 거친다는 것을 알게 되었다.
+
+세삼 하나하나 다 컨트롤 해줘야 하는 부분에 대해서 다시금 인지를 하게 되었기에, 반대로 디코딩 과정(parser) 역시 각각의 단계가 있을것이고 시간이 된다면 추가적으로 다뤄봐도 좋겠다.
+
+그리고 여전히 chromium 의 코드는 각자의 책임을 확실히 나누고 레이어를 잘 나누어 놓았다고 느낀다. 프론트엔드 설계를 할 때에도 책임에 대해서 고민이 많은데, 알게모르게 도움이 되기도 하고 자극도 되기도 한다.
+
+최근 c++ 을 학습하는 입장에서 각 메서드의 사용된 문법 및 왜 이렇게 사용했는지에 대해서 분석해보면 또 다른 시야가 생기는 것 같다. 현 포스팅에는 담지 못했지만, 따로 정리해서 다른 포스팅에서는 한번 더 다뤄보고자 한다.
+
+처음 서드파티의 이슈에 대해서 포스팅을 쓸 정도로 살펴본 것이지만, 앞으로 이렇게 이슈들에 대해서 다뤄보는 것도 모르는 세상을 알게 되는 것 같아 꾸준히 해보고자 한다.
